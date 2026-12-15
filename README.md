@@ -62,6 +62,7 @@ python3 -I import-cartes.py importer --simulation
 | `extensions_photo`, `extensions_video` | The files that get copied. |
 | `depot` *(optional)* | The intermediate folder, relative to the root of the destination's disk (`.import-cartes-depot` by default). If the destination is on the Mac's own disk: `~/.import-cartes-depot`. |
 | `journal` *(optional)* | The list of what has already been imported (`journal/importes.tsv` by default). Placed in a synced folder, it is shared by several Macs. |
+| `routages` *(optional)* | Files that go somewhere else than `destination`, e.g. a camera's video clips straight into the editing folder. Each rule: `marque` (text contained in the EXIF make), `extensions`, `destination` (must already exist, otherwise the file is filed normally), `dossier` (subfolder created there, `{jour}` and `{appareil}` replaced). Example: `{"marque": "FUJI", "extensions": ["mov"], "destination": "~/Videos/Editing", "dossier": "Rushs {jour}_{appareil}"}`. A clip later moved by hand anywhere inside that destination is still recognised. |
 
 Game console cards (the New 2DS XL's SD, an R4 card) are always ignored, despite their `DCIM` folder: they carry the `.console-2ds` or `.carte-ds` marker (14/11/2026, the 2DS's SD had been imported and ejected right in the middle of installing mods).
 

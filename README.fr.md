@@ -62,6 +62,7 @@ python3 -I import-cartes.py importer --simulation
 | `extensions_photo`, `extensions_video` | Les fichiers copiés. |
 | `depot` *(facultatif)* | Le dossier intermédiaire, relatif à la racine du disque de la destination (`.import-cartes-depot` par défaut). Si la destination est sur le disque du Mac : `~/.import-cartes-depot`. |
 | `journal` *(facultatif)* | La liste de ce qui a déjà été importé (`journal/importes.tsv` par défaut). Placée dans un dossier synchronisé, elle est commune à plusieurs Mac. |
+| `routages` *(facultatif)* | Les fichiers qui vont ailleurs que dans `destination`, par exemple les rushs vidéo d'un appareil directement dans le dossier de montage. Chaque règle : `marque` (texte contenu dans la marque EXIF), `extensions`, `destination` (doit déjà exister, sinon le fichier est rangé normalement), `dossier` (sous-dossier créé dedans, `{jour}` et `{appareil}` remplacés). Exemple : `{"marque": "FUJI", "extensions": ["mov"], "destination": "~/Movies/Montage", "dossier": "Rushs {jour}_{appareil}"}`. Un rush déplacé ensuite à la main n'importe où dans cette destination reste reconnu. |
 
 Les cartes des consoles (SD de la New 2DS XL, carte R4) sont toujours ignorées, malgré leur dossier `DCIM` : elles portent le repère `.console-2ds` ou `.carte-ds` (14/11/2026, la SD de la 2DS avait été importée et éjectée en pleine pose de mods).
 

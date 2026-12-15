@@ -59,6 +59,11 @@ class ImportCartes(unittest.TestCase):
                         f"-DateTimeOriginal={date}", f"-Comment={note or nom}", str(f)], check=True)
         return f
 
+    def rush(self, carte: str, nom: str, modele="FUJIFILM X-T4") -> Path:
+        """« Vidéo » : un JPEG avec ses EXIF, renommé en .MOV après coup (exiftool lit le contenu, pas l'extension)."""
+        f = self.photo(carte, Path(nom).stem + ".JPG", modele=modele)
+        return f.rename(f.with_name(nom))
+
     def importer(self, *cartes: str, simulation=False) -> subprocess.CompletedProcess:
         env = dict(os.environ, IMPORT_CARTES_CONFIG=str(self.config), IMPORT_CARTES_ETAT=str(self.t / "etat"))
         args = [sys.executable, "-I", str(SCRIPT), "importer"] + (["--simulation"] if simulation else [])
@@ -89,6 +94,40 @@ class ImportCartes(unittest.TestCase):
         self.assertEqual(self.sur_la_carte("CARTE"), [])
         self.assertEqual(len(self.journal.read_text(encoding="utf-8").splitlines()), 4)  # en-tête + 3
         self.assertEqual(list((self.t / "depot").iterdir()), [])  # dépôt intermédiaire vidé
+
+    def test_rushs_fuji_routes_vers_le_montage(self):
+        montage = self.t / "YouTube" / "_EnCours"
+        montage.mkdir(parents=True)
+        self.regler(routages=[{"marque": "FUJIFILM", "extensions": ["mov"], "destination": str(montage),
+                               "dossier": "Rushs {jour}_{appareil}"}],
+                    appareils=[{"marque": "FUJIFILM", "modele": "X-T4", "nom": "XT4"}])
+        self.photo("CARTE", "DSCF0001.JPG", modele="FUJIFILM X-T4")
+        rush = self.rush("CARTE", "DSCF0002.MOV")
+        octets = rush.read_bytes()
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-09_XT4"), ["DSCF0001.JPG"])           # la photo : rangement normal
+        self.assertEqual((montage / "Rushs 2026-11-09_XT4" / "DSCF0002.MOV").read_bytes(), octets)
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+        self.assertIn("../YouTube/_EnCours/Rushs 2026-11-09_XT4/DSCF0002.MOV", self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(list((self.t / "depot").iterdir()), [])
+        # Rush déplacé à la main dans le dossier de sa vidéo, puis carte rebranchée sans avoir été vidée : pas recopié.
+        (montage / "Vidéo 300").mkdir()
+        (montage / "Rushs 2026-11-09_XT4" / "DSCF0002.MOV").rename(montage / "Vidéo 300" / "DSCF0002.MOV")
+        rush.parent.mkdir(parents=True, exist_ok=True)
+        rush.write_bytes(octets)
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((montage / "Rushs 2026-11-09_XT4" / "DSCF0002.MOV").exists())
+        self.assertEqual(self.sur_la_carte("CARTE"), [])  # copie identique retrouvée : effacé de la carte
+
+    def test_routage_sans_destination_rangement_normal(self):
+        self.regler(routages=[{"marque": "FUJIFILM", "extensions": ["mov"], "destination": str(self.t / "absent")}])
+        self.rush("CARTE", "DSCF0002.MOV")
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-09_FUJIFILMXT4"), ["DSCF0002.MOV"])
+        self.assertFalse((self.t / "absent").exists())
 
     def test_jamais_deux_fois(self):
         f = self.photo("CARTE", "DSC_0001.JPG")

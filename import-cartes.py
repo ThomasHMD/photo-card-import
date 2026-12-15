@@ -62,6 +62,12 @@ JOURNAL_TEXTE = LOGS / "import-cartes.log"
 PROGRESSION, DERNIER, VUS, VERROU = (LOCAL / n for n in ("progression.json", "dernier.json", "vus.json", "verrou"))
 VIDEOS = {e.lower() for e in CONFIG["extensions_video"]}
 EXTS = {e.lower() for e in CONFIG["extensions_photo"]} | VIDEOS
+# Routages : certains fichiers vont ailleurs que dans la destination (rushs vidéo du Fuji → dossier de montage YouTube).
+# Première règle dont la marque EXIF contient « marque » et dont l'extension est dans « extensions » ; « dossier » =
+# nom du sous-dossier créé dans sa « destination » ({jour}, {appareil}). Destination absente : rangement normal.
+ROUTAGES = [dict(r, racine=chemin(r["destination"], CONFIG_FICHIER.parent),
+                 exts={e.lower().lstrip(".") for e in r.get("extensions", [])})
+            for r in CONFIG.get("routages", [])]
 EXIFTOOL = shutil.which("exiftool", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
 COLONNES = ["importe_le", "appareil", "fichier", "taille", "prise_de_vue", "destination", "volume"]
 RE_DATE = re.compile(r"^(\d{4})-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
@@ -224,6 +230,46 @@ def date_prise(meta: dict, video: bool) -> str | None:
     return None
 
 
+def routage(make, ext: str) -> dict | None:
+    mk = str(make or "").upper()
+    for r in ROUTAGES:
+        if r.get("marque", "").upper() in mk and ext in r["exts"] and r["racine"].is_dir():
+            return r
+    return None
+
+
+def marque_de_la_carte(meta: dict[str, dict]) -> str:
+    """Pour un fichier sans marque EXIF : la marque la plus fréquente de la carte."""
+    vus: dict[str, int] = {}
+    for m in meta.values():
+        if m.get("Make"):
+            vus[str(m["Make"])] = vus.get(str(m["Make"]), 0) + 1
+    return max(vus, key=vus.get) if vus else ""
+
+
+def relatif(p: Path) -> str:
+    """Chemin noté dans le journal et dans « dossiers » : relatif à la destination (« ../… » pour un routage),
+    pour rester juste sur les deux Mac, dont le dossier Dropbox n'est pas au même endroit."""
+    return os.path.relpath(p, DEST)
+
+
+def sous(dossier: str) -> Path:
+    return Path(os.path.normpath(DEST / dossier))
+
+
+def libelle(dossier: str) -> str:
+    return dossier if not dossier.startswith("..") else "/".join(Path(dossier).parts[-2:])
+
+
+def meme_disque(a: Path, b: Path) -> bool:
+    while not a.exists() and a != a.parent:
+        a = a.parent
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
 def nom_appareil(make, model) -> str | None:
     mk, md = str(make or "").upper(), str(model or "").upper()
     if mk or md:
@@ -276,16 +322,19 @@ def noter(lignes: list[list[str]]) -> None:
 def index_dest() -> dict[str, Path]:
     """« nom|taille » → chemin, pour tout ce qui est déjà dans la destination (posé à la main avant l'outil compris)."""
     idx: dict[str, Path] = {}
-    for racine, dossiers, noms in os.walk(DEST):
-        dossiers[:] = [d for d in dossiers if not d.startswith(".")]
-        for n in noms:
-            if n.startswith("."):
-                continue
-            p = Path(racine) / n
-            try:
-                idx.setdefault(f"{nfc(n)}|{p.stat().st_size}", p)
-            except OSError:
-                pass
+    # Destinations des routages aussi, mais seulement leurs extensions : un rush déplacé à la main dans le dossier de
+    # sa vidéo est retrouvé, une image homonyme du dossier de montage ne passe pas pour une photo déjà importée.
+    for base, exts in [(DEST, None)] + [(r["racine"], r["exts"]) for r in ROUTAGES]:
+        for racine, dossiers, noms in os.walk(base):
+            dossiers[:] = [d for d in dossiers if not d.startswith(".")]
+            for n in noms:
+                if n.startswith(".") or (exts is not None and Path(n).suffix.lower().lstrip(".") not in exts):
+                    continue
+                p = Path(racine) / n
+                try:
+                    idx.setdefault(f"{nfc(n)}|{p.stat().st_size}", p)
+                except OSError:
+                    pass
     return idx
 
 
@@ -366,6 +415,7 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
         fichiers = lister(vol)
         meta = lire_exif(fichiers)
         par_defaut = appareil_de_la_carte(meta, vol)
+        marque_defaut = marque_de_la_carte(meta)
         for f in fichiers:
             try:
                 st = f.stat()
@@ -390,10 +440,14 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
                 deja += 1
                 dest_de[cle] = deja_dest[index]
                 if not simulation:
-                    noter([[maintenant, app, f.name, str(st.st_size), quand, str(deja_dest[index].relative_to(DEST)), vol.name]])
+                    noter([[maintenant, app, f.name, str(st.st_size), quand, relatif(deja_dest[index]), vol.name]])
                 a_vider.append((f, cle, st.st_size))
                 continue
-            plan.append((f, st.st_size, quand, app, f"{quand[:10]}_{app}", vol, cle))
+            dossier = f"{quand[:10]}_{app}"
+            r = routage(m.get("Make") or marque_defaut, f.suffix.lower().lstrip("."))
+            if r:
+                dossier = relatif(r["racine"] / r.get("dossier", "{jour}_{appareil}").format(jour=quand[:10], appareil=app))
+            plan.append((f, st.st_size, quand, app, dossier, vol, cle))
 
     octets_total = sum(p[1] for p in plan)
     if simulation:
@@ -404,7 +458,7 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
             par_dossier[p[4]][1] += p[1]
         print(f"{noms_vol} → {DEST}")
         for d, (n, o) in sorted(par_dossier.items()):
-            print(f"  {d} : {fichiers_txt(n)}, {go(o)}")
+            print(f"  {libelle(d)} : {fichiers_txt(n)}, {go(o)}")
         print(f"À copier : {fichiers_txt(len(plan))}, {go(octets_total)} · déjà importés : {deja}")
         if vider:
             abri = sum(1 for _, cle, _ in a_vider if dest_de.get(cle) and dest_de[cle].exists())
@@ -439,14 +493,16 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
         for i, (f, taille, quand, app, dossier, vol, cle) in enumerate(plan):
             etat.update(fait=i, octets_fait=octets, fichier=f.name)
             ecrire(PROGRESSION, etat)
-            cible = place_libre(DEST / dossier / f.name, taille, reserves)
+            cible = place_libre(sous(dossier) / f.name, taille, reserves)
             if cible is None:  # le même fichier est déjà à sa place
                 deja += 1
-                dest_de[cle] = DEST / dossier / f.name
+                dest_de[cle] = sous(dossier) / f.name
                 noter([[maintenant, app, f.name, str(taille), quand, f"{dossier}/{f.name}", vol.name]])
                 a_vider.append((f, cle, taille))
                 continue
-            tampon = passage / dossier / cible.name if passage else cible
+            # Dépôt seulement s'il est sur le disque de la cible (rangement = renommage) ; dossier numéroté : « dossier »
+            # peut commencer par « .. » (routage) et ne doit pas sortir du dépôt.
+            tampon = passage / f"{i:05d}" / cible.name if passage and meme_disque(cible.parent, passage.parent) else cible
             try:
                 tampon.parent.mkdir(parents=True, exist_ok=True)
                 copier_verifie(f, tampon)
@@ -480,7 +536,7 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
                 log(f"rangement impossible {tampon} → {cible} : {e}")
                 continue
             dossiers[dossier] = dossiers.get(dossier, 0) + 1
-            lignes.append([maintenant, app, f.name, str(taille), quand, str(cible.relative_to(DEST)), vol.name])
+            lignes.append([maintenant, app, f.name, str(taille), quand, relatif(cible), vol.name])
             dest_de[cle] = cible
             verifies.add(str(f))
             a_vider.append((f, cle, taille))
@@ -544,7 +600,7 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
         f"{restes} laissés, éjectée(s) : {ejectees or 'non'}, {len(erreurs)} erreurs · {dossiers}")
 
     if lignes:
-        texte = f"{fichiers_txt(len(lignes))} ({go(octets)}) → " + ", ".join(f"{d} ({n})" for d, n in sorted(dossiers.items())) + "."
+        texte = f"{fichiers_txt(len(lignes))} ({go(octets)}) → " + ", ".join(f"{libelle(d)} ({n})" for d, n in sorted(dossiers.items())) + "."
     elif not erreurs:
         texte = f"Rien de neuf ({fichiers_txt(deja)} déjà importé{'s' if deja > 1 else ''})."
     else:
@@ -641,7 +697,7 @@ def menu() -> None:
             print(f"--Carte : {dernier.get('vides', 0)} effacés, {dernier.get('restes', 0)} laissés"
                   + (", éjectée" if dernier.get("ejectees") else ""))
         for d, n in sorted(dernier.get("dossiers", {}).items()):
-            print(f"--{d} ({n}) | bash=/usr/bin/open param1={q(DEST / d)} terminal=false")
+            print(f"--{libelle(d)} ({n}) | bash=/usr/bin/open param1={q(sous(d))} terminal=false")
         for e in dernier.get("erreurs", [])[:10]:
             print(f"--⚠︎ {e.replace('|', '/')}")
     print(f"Tout importer maintenant | bash={q(plugin)} param1=importer terminal=false refresh=true")
