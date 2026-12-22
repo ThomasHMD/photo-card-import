@@ -184,6 +184,87 @@ class ImportCartes(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.dans("2026-11-09_D750"), [])
 
+    # ------------------------------------------------------------------------------------------------ voyages
+
+    def voyages(self, liste=None, **reglages):
+        (self.config.parent / "voyages.json").write_text(json.dumps(
+            liste if liste is not None else [{"debut": "2026-11-08", "fin": "2026-11-10", "destination": "Copen/hague: Nord "}]),
+            encoding="utf-8")
+        self.regler(voyages=dict({"fichier": "voyages.json"}, **reglages))
+
+    def test_voyage_dossier_imbrique_puis_jamais_deux_fois(self):
+        self.voyages()
+        f = self.photo("CARTE", "DSC_0001.JPG")
+        garde = f.read_bytes()
+        self.photo("CARTE", "DSC_0002.JPG", date="2026:11:20 10:00:00")  # hors voyage
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("11-2026-Copen-hague-Nord/2026-11-09_D750"), ["DSC_0001.JPG"])
+        self.assertEqual(self.dans("2026-11-20_D750"), ["DSC_0002.JPG"])
+        self.assertIn("11-2026-Copen-hague-Nord/2026-11-09_D750/DSC_0001.JPG", self.journal.read_text(encoding="utf-8"))
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(garde)
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("11-2026-Copen-hague-Nord/2026-11-09_D750"), ["DSC_0001.JPG"])
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    def test_voyage_simulation_et_bornes(self):
+        self.voyages([{"debut": "2026-11-09", "fin": "2026-11-09", "destination": "Un"},
+                      {"debut": "2026-11-09", "fin": "2026-11-12", "destination": "Deux"}])
+        self.photo("CARTE", "DSC_0001.JPG")
+        r = self.importer("CARTE", simulation=True)
+        self.assertIn("11-2026-Un/2026-11-09_D750", r.stdout)  # chevauchement : le premier
+        self.assertFalse(self.dest.exists() and any(self.dest.iterdir()))
+
+    def test_voyage_rush_fuji_non_regroupe(self):
+        montage = self.t / "YouTube"
+        montage.mkdir()
+        self.voyages()
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        cfg.update(routages=[{"marque": "FUJIFILM", "extensions": ["mov"], "destination": str(montage),
+                              "dossier": "Rushs {jour}_{appareil}"}],
+                   appareils=[{"marque": "FUJIFILM", "modele": "X-T4", "nom": "XT4"}])
+        self.config.write_text(json.dumps(cfg), encoding="utf-8")
+        self.photo("CARTE", "DSCF0001.JPG", modele="FUJIFILM X-T4")
+        self.rush("CARTE", "DSCF0002.MOV")
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("11-2026-Copen-hague-Nord/2026-11-09_XT4"), ["DSCF0001.JPG"])
+        self.assertEqual([p.name for p in (montage / "Rushs 2026-11-09_XT4").iterdir()], ["DSCF0002.MOV"])
+
+    def test_voyages_actualiser_met_a_jour_le_fichier(self):
+        self.voyages([])
+        script = self.config.parent / "maj.py"
+        script.write_text("import json\njson.dump([{'debut': '2026-11-09', 'fin': '2026-11-09', 'destination': 'Rome'}],"
+                          " open('voyages.json', 'w'))\n", encoding="utf-8")
+        self.regler(voyages={"fichier": "voyages.json", "actualiser": [sys.executable, "maj.py"]})
+        self.photo("CARTE", "DSC_0001.JPG")
+        r = self.importer("CARTE")
+        self.assertEqual(self.dans("11-2026-Rome/2026-11-09_D750"), ["DSC_0001.JPG"], r.stdout + r.stderr)
+
+    def test_voyages_actualiser_en_echec_ou_trop_lent_import_normal(self):
+        for cmd in ([sys.executable, "-c", "import sys; sys.exit(3)"], ["commande-qui-n-existe-pas"],
+                    [sys.executable, "-c", "import time; time.sleep(60)"]):  # la dernière : délai de 20 s dépassé
+            self.voyages(actualiser=cmd)
+            self.photo("CARTE", "DSC_0001.JPG")
+            r = self.importer("CARTE")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.dans("11-2026-Copen-hague-Nord/2026-11-09_D750"), ["DSC_0001.JPG"])  # fichier existant gardé
+            shutil.rmtree(self.dest)
+            self.journal.unlink()
+
+    def test_voyages_fichier_absent_ou_illisible_comportement_normal(self):
+        self.regler(voyages={"fichier": "absent.json"})
+        self.photo("CARTE", "DSC_0001.JPG")
+        self.importer("CARTE")
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG"])
+        (self.config.parent / "abime.json").write_text("{pas du json", encoding="utf-8")
+        self.regler(voyages={"fichier": "abime.json"})
+        self.photo("CARTE", "DSC_0002.JPG")
+        self.importer("CARTE")
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG", "DSC_0002.JPG"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

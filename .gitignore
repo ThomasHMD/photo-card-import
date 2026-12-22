@@ -5,3 +5,4 @@ NOTES.md
 journal/
 __pycache__/
 .DS_Store
+voyages-notion.py

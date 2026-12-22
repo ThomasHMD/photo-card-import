@@ -11,6 +11,8 @@
     {"marque": "", "modele": "645D", "nom": "Pentax645D"},
     {"marque": "FUJIFILM", "modele": "X-T4", "nom": "XT4"}
   ],
+  "_voyages": "Facultatif (retirez le _ pour l'activer) : les photos prises pendant un voyage vont dans un dossier de voyage (« 06-2025-Lisbonne/2025-06-14_D750 »). fichier : JSON [{\"debut\": \"2025-06-14\", \"fin\": \"2025-06-17\", \"destination\": \"Lisbonne\"}] ; actualiser (facultatif) : commande lancée avant chaque import pour le rafraîchir (20 s au plus, un échec est ignoré) ; format : {annee}, {mois}, {destination}.",
+  "_voyages_exemple": {"fichier": "voyages.json", "format": "{mois}-{annee}-{destination}"},
   "extensions_photo": ["3fr", "fff", "nef", "nrw", "pef", "dng", "raf", "arw", "cr2", "cr3", "orf", "rw2", "jpg", "jpeg", "heic", "heif", "hif", "tif", "tiff"],
   "extensions_video": ["mov", "mp4", "avi", "m4v"]
 }

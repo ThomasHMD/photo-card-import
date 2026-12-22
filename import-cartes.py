@@ -68,6 +68,10 @@ EXTS = {e.lower() for e in CONFIG["extensions_photo"]} | VIDEOS
 ROUTAGES = [dict(r, racine=chemin(r["destination"], CONFIG_FICHIER.parent),
                  exts={e.lower().lstrip(".") for e in r.get("extensions", [])})
             for r in CONFIG.get("routages", [])]
+# Voyages (facultatif) : les photos prises un jour de voyage vont dans « <nom du voyage>/<jour>_<appareil> ». « fichier » =
+# JSON [{"debut": "2025-06-14", "fin": "2025-06-17", "destination": "Lisbonne"}, …] ; « actualiser » = commande
+# facultative qui le rafraîchit au début d'un vrai import ; « format » : {annee}, {mois}, {destination}.
+VOYAGES = CONFIG.get("voyages") or {}
 EXIFTOOL = shutil.which("exiftool", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
 COLONNES = ["importe_le", "appareil", "fichier", "taille", "prise_de_vue", "destination", "volume"]
 RE_DATE = re.compile(r"^(\d{4})-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
@@ -261,6 +265,44 @@ def libelle(dossier: str) -> str:
     return dossier if not dossier.startswith("..") else "/".join(Path(dossier).parts[-2:])
 
 
+def actualiser_voyages() -> None:
+    """Lance la commande « actualiser » des voyages (20 s au plus). Échec, délai ou hors ligne : consigné, ignoré."""
+    cmd = VOYAGES.get("actualiser")
+    if not cmd:
+        return
+    try:
+        r = subprocess.run(cmd, cwd=CONFIG_FICHIER.parent, capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            log(f"voyages : actualisation échouée (code {r.returncode}) : {(r.stderr or r.stdout).strip()[-200:]}")
+    except subprocess.TimeoutExpired:
+        log("voyages : actualisation trop longue (20 s), fichier existant gardé")
+    except Exception as e:  # commande absente, etc. : l'import ne doit jamais échouer pour ça
+        log(f"voyages : actualisation impossible : {e!r}")
+
+
+def lire_voyages() -> list[tuple[str, str, str]]:
+    """[(début, fin, nom du dossier de voyage)] dans l'ordre du fichier ; absent ou illisible : []."""
+    if not VOYAGES.get("fichier"):
+        return []
+    try:
+        data = json.loads(chemin(VOYAGES["fichier"], CONFIG_FICHIER.parent).read_text(encoding="utf-8"))
+        modele = VOYAGES.get("format", "{mois}-{annee}-{destination}")
+        out = []
+        for v in data:
+            debut, fin = str(v["debut"])[:10], str(v.get("fin") or v["debut"])[:10]
+            dest = re.sub(r"\s*[/:]\s*", "-", str(v["destination"])).strip()
+            nom = modele.format(annee=debut[:4], mois=debut[5:7], destination=dest).strip()
+            if nom and re.match(r"^\d{4}-\d{2}-\d{2}$", debut) and re.match(r"^\d{4}-\d{2}-\d{2}$", fin):
+                out.append((debut, fin, nom))
+        return out
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return []
+
+
+def voyage_du(jour: str, voyages: list[tuple[str, str, str]]) -> str | None:
+    return next((nom for debut, fin, nom in voyages if debut <= jour <= fin), None)
+
+
 def meme_disque(a: Path, b: Path) -> bool:
     while not a.exists() and a != a.parent:
         a = a.parent
@@ -403,6 +445,9 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
         ecrire(PROGRESSION, etat)
         log(f"début : {noms_vol}")
 
+    if not simulation:
+        actualiser_voyages()
+    voyages = lire_voyages()
     journal, deja_dest = lire_journal(), index_dest()
     plan = []                  # à copier
     a_vider = []               # (fichier sur la carte, clé, taille) : effacé si sa copie identique est dans la destination
@@ -444,6 +489,9 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
                 a_vider.append((f, cle, st.st_size))
                 continue
             dossier = f"{quand[:10]}_{app}"
+            voyage = voyage_du(quand[:10], voyages)
+            if voyage:
+                dossier = f"{voyage}/{dossier}"
             r = routage(m.get("Make") or marque_defaut, f.suffix.lower().lstrip("."))
             if r:
                 dossier = relatif(r["racine"] / r.get("dossier", "{jour}_{appareil}").format(jour=quand[:10], appareil=app))
