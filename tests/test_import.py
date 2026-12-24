@@ -9,6 +9,7 @@ regarde les vrais volumes de /Volumes, n'est jamais lancée ici. Il faut exiftoo
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "import-cartes.py"
 EXIFTOOL = shutil.which("exiftool", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
@@ -65,7 +67,8 @@ class ImportCartes(unittest.TestCase):
         return f.rename(f.with_name(nom))
 
     def importer(self, *cartes: str, simulation=False) -> subprocess.CompletedProcess:
-        env = dict(os.environ, IMPORT_CARTES_CONFIG=str(self.config), IMPORT_CARTES_ETAT=str(self.t / "etat"))
+        env = dict(os.environ, IMPORT_CARTES_CONFIG=str(self.config), IMPORT_CARTES_ETAT=str(self.t / "etat"),
+                   HOME=str(self.t / "home"))  # faux dossier personnel : le dépôt par défaut reste dans le test
         args = [sys.executable, "-I", str(SCRIPT), "importer"] + (["--simulation"] if simulation else [])
         return subprocess.run(args + [str(self.t / c) for c in cartes], env=env, capture_output=True, text=True)
 
@@ -183,6 +186,348 @@ class ImportCartes(unittest.TestCase):
         self.assertEqual(self.sur_la_carte("CARTE"), ["DSC_0001.JPG"])
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.dans("2026-11-09_D750"), [])
+
+    # ------------------------------------------------------------------------------------------------ même nom, même taille
+
+    def jumelles(self) -> tuple[bytes, bytes]:
+        """Une photo importée, puis une autre de même nom et même taille (compteur repassé), prise un autre jour."""
+        a = self.photo("CARTE", "DSC_0001.JPG", note="AAAA")
+        premiere = a.read_bytes()
+        self.importer("CARTE")
+        b = self.photo("CARTE", "DSC_0001.JPG", note="BBBB", date="2026:11:09 11:00:00")
+        seconde = b.read_bytes()
+        self.assertEqual(len(premiere), len(seconde))
+        self.assertNotEqual(premiere, seconde)
+        return premiere, seconde
+
+    def test_meme_nom_meme_taille_contenu_different_les_deux_gardees(self):
+        self.regler(vider_la_carte=False)
+        premiere, seconde = self.jumelles()
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG", "DSC_0001_2.JPG"])
+        self.assertEqual((self.dest / "2026-11-09_D750" / "DSC_0001.JPG").read_bytes(), premiere)
+        self.assertEqual((self.dest / "2026-11-09_D750" / "DSC_0001_2.JPG").read_bytes(), seconde)
+        self.assertIn("2026-11-09_D750/DSC_0001_2.JPG", self.journal.read_text(encoding="utf-8"))
+        self.assertIn("contenu différent", (self.t / "etat" / "logs" / "import-cartes.log").read_text(encoding="utf-8"))
+        r = self.importer("CARTE")  # carte rebranchée : rien de neuf
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG", "DSC_0001_2.JPG"])
+        self.assertEqual(len(self.journal.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_meme_nom_meme_taille_autre_jour_copiee_dans_son_dossier(self):
+        self.photo("CARTE", "DSC_0001.JPG", note="AAAA")
+        self.importer("CARTE")
+        self.photo("CARTE", "DSC_0001.JPG", note="BBBB", date="2026:11:12 10:00:00")
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-12_D750"), ["DSC_0001.JPG"])
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    def test_meme_contenu_deja_la_puis_rien_de_neuf(self):
+        self.regler(vider_la_carte=False)
+        f = self.photo("CARTE", "DSC_0001.JPG")
+        pose = self.dest / "a-la-main"
+        pose.mkdir(parents=True)
+        shutil.copy2(f, pose / f.name)
+        for _ in range(2):  # premier branchement, puis carte rebranchée
+            r = self.importer("CARTE")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual([p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*.JPG")],
+                             ["a-la-main/DSC_0001.JPG"])
+        self.assertEqual(len(self.journal.read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_deja_en_2_le_journal_note_le_bon_fichier(self):
+        self.photo("CARTE", "DSC_0001.JPG", note="AAAA")
+        self.importer("CARTE")
+        g = self.photo("CARTE", "DSC_0001.JPG", note="BBBB", date="2026:11:09 11:00:00")
+        shutil.copy2(g, self.dest / "2026-11-09_D750" / "DSC_0001_2.JPG")  # posée sans être au journal
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG", "DSC_0001_2.JPG"])
+        self.assertTrue(self.journal.read_text(encoding="utf-8").splitlines()[-1].split("\t")[5].endswith("_2.JPG"))
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    # ------------------------------------------------------------------------------------------------ dépôt dangereux
+
+    def temoins(self, *dossiers: Path) -> list[Path]:
+        res = []
+        for d in dossiers:
+            d.mkdir(parents=True, exist_ok=True)
+            res.append(d / "temoin.txt")
+            res[-1].write_text("à moi", encoding="utf-8")
+        return res
+
+    def verifier_temoins(self, temoins: list[Path]):
+        self.assertEqual([str(p) for p in temoins if not p.exists()], [], "fichiers supprimés")
+
+    def refus(self, depot: str):
+        temoins = self.temoins(self.t, self.t / "home", self.dest, self.dest / "ancien")
+        self.regler(depot=depot)
+        self.photo("CARTE", "DSC_0001.JPG")
+        r = self.importer("CARTE")
+        self.verifier_temoins(temoins)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.sur_la_carte("CARTE"), ["DSC_0001.JPG"])
+        self.assertEqual(self.dans("2026-11-09_D750"), [])
+        self.assertIn("Réglage « depot » refusé", (self.t / "etat" / "logs" / "import-cartes.log").read_text(encoding="utf-8"))
+
+    def test_depot_dossier_personnel_refuse(self):
+        self.refus("~")
+
+    def test_depot_parent_de_la_destination_refuse(self):
+        self.refus(str(self.t))
+
+    def test_depot_destination_refuse(self):
+        self.refus(str(self.dest))
+
+    def test_depot_vide_ou_point_ne_supprime_rien(self):
+        temoins = self.temoins(self.t, self.t / "home", self.t / "home" / ".import-cartes-depot", self.dest)
+        for depot in ("", "."):
+            self.regler(depot=depot)
+            self.photo("CARTE", "DSC_0001.JPG", note=depot or "vide", date=f"2026:11:09 1{len(depot)}:00:00")
+            r = self.importer("CARTE")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.verifier_temoins(temoins)
+
+    def test_depot_existant_seul_le_sous_dossier_de_l_outil_est_vide(self):
+        temoins = self.temoins(self.t / "depot", self.t / "depot" / "20260101-000000")
+        reste = self.temoins(self.t / "depot" / "import-cartes-passages" / "20260101-000000")[0]
+        self.photo("CARTE", "DSC_0001.JPG")
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.verifier_temoins(temoins)
+        self.assertFalse(reste.exists())  # reste d'un import interrompu : effacé
+
+    def sur_un_faux_disque(self, depot):
+        """Charge le script avec une destination sur un faux volume (t/disque) et rend ce que depot_local() donne,
+        après le ménage qu'en ferait importer(). Rien n'est lancé sur un vrai volume."""
+        disque = self.t / "disque"
+        self.regler(depot=depot, destination=str(disque / "Photos" / "Import"))
+        env = {"IMPORT_CARTES_CONFIG": str(self.config), "IMPORT_CARTES_ETAT": str(self.t / "etat"),
+               "HOME": str(self.t / "home")}
+        vrai, faux = os.path.ismount, os.path.realpath(disque)
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "dont_write_bytecode", True):
+            spec = importlib.util.spec_from_file_location("import_cartes_test", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            with mock.patch("os.path.ismount", lambda p: os.path.realpath(p) == faux or vrai(p)):
+                try:
+                    d = module.depot_local()
+                except Exception as e:
+                    return e
+                # Garde-fou du test lui-même : jamais de ménage hors du dossier du test.
+                self.assertTrue(os.path.realpath(d).startswith(os.path.realpath(self.t) + os.sep), d)
+                module.vider_depot(d)
+                return d
+
+    def test_disque_externe_racine_et_parents_refuses(self):
+        disque = self.t / "disque"
+        temoins = self.temoins(disque, disque / "Photos", disque / "Photos" / "Import", disque / "Autre")
+        for depot in (".", "..", str(disque), str(disque / "Photos")):
+            res = self.sur_un_faux_disque(depot)
+            self.verifier_temoins(temoins)
+            self.assertEqual(type(res).__name__, "DepotRefuse", f"depot={depot!r} : {res}")
+
+    def test_disque_externe_vide_prend_le_defaut(self):
+        disque = self.t / "disque"
+        temoins = self.temoins(disque, disque / "Photos" / "Import", disque / ".import-cartes-depot")
+        res = self.sur_un_faux_disque("")
+        self.verifier_temoins(temoins)
+        self.assertEqual(res, disque / ".import-cartes-depot" / "import-cartes-passages")
+
+    # ------------------------------------------------------------------------------------------------ pannes et collisions
+
+    def environnement(self) -> dict:
+        return {"IMPORT_CARTES_CONFIG": str(self.config), "IMPORT_CARTES_ETAT": str(self.t / "etat"),
+                "HOME": str(self.t / "home")}
+
+    def charger(self):
+        """Le script chargé dans le test (mêmes réglages et état isolés), pour provoquer une panne au bon moment."""
+        with mock.patch.dict(os.environ, self.environnement()), mock.patch.object(sys, "dont_write_bytecode", True):
+            spec = importlib.util.spec_from_file_location("import_cartes_test", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        return module
+
+    def journal_texte(self) -> str:
+        return (self.t / "etat" / "logs" / "import-cartes.log").read_text(encoding="utf-8")
+
+    def test_panne_avant_la_copie_journalisee_et_signalee(self):
+        self.photo("CARTE", "DSC_0001.JPG")
+        module = self.charger()
+        with mock.patch.object(module, "EXIFTOOL", None), mock.patch.object(sys, "stderr"):
+            self.assertEqual(module.main(["x", "importer", str(self.t / "CARTE")]), 1)
+        dernier = json.loads((self.t / "etat" / "dernier.json").read_text(encoding="utf-8"))
+        self.assertIn("exiftool introuvable", dernier["erreurs"][0])
+        self.assertIn("RuntimeError", self.journal_texte())
+        self.assertFalse((self.t / "etat" / "progression.json").exists())
+        self.assertEqual(self.sur_la_carte("CARTE"), ["DSC_0001.JPG"])
+
+    def test_cible_apparue_pendant_la_copie_bis_existant_jamais_ecrase(self):
+        f = self.photo("CARTE", "DSC_0001.JPG")
+        octets = f.read_bytes()
+        jour = self.dest / "2026-11-09_D750"
+        module = self.charger()
+        vraie = module.copier_verifie
+
+        def copie(src, dst):
+            vraie(src, dst)
+            jour.mkdir(parents=True, exist_ok=True)
+            (jour / "DSC_0001.JPG").write_bytes(octets)
+            (jour / "DSC_0001_bis.JPG").write_bytes(b"autre")
+            (jour / "DSC_0001_bis2.JPG").write_bytes(b"encore une autre")
+
+        with mock.patch.object(module, "copier_verifie", copie):
+            self.assertEqual(module.importer([self.t / "CARTE"]), 0)
+        self.assertEqual((jour / "DSC_0001.JPG").read_bytes(), octets)
+        self.assertEqual((jour / "DSC_0001_bis.JPG").read_bytes(), b"autre")
+        self.assertEqual((jour / "DSC_0001_bis2.JPG").read_bytes(), b"encore une autre")
+        self.assertEqual((jour / "DSC_0001_bis3.JPG").read_bytes(), octets)
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    def test_tampon_reste_dans_un_depot_dans_la_destination_photo_recopiee(self):
+        f = self.photo("CARTE", "DSC_0001.JPG")
+        octets = f.read_bytes()
+        reste = self.dest / "tampons" / "import-cartes-passages" / "20260101-000000" / "00000" / "DSC_0001.JPG"
+        reste.parent.mkdir(parents=True)
+        shutil.copy2(f, reste)
+        self.regler(depot=str(self.dest / "tampons"))
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(reste.exists())
+        self.assertEqual((self.dest / "2026-11-09_D750" / "DSC_0001.JPG").read_bytes(), octets)
+        self.assertIn("2026-11-09_D750/DSC_0001.JPG", self.journal.read_text(encoding="utf-8"))
+        self.assertNotIn("tampons", self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    def erreur_de_lecture_de_la_carte(self):
+        """Importe CARTE en direct : erreur comptée et notifiée, carte pas éjectée, photo lisible importée."""
+        self.regler(ejecter_apres_import=True)
+        module = self.charger()
+        with mock.patch.object(module, "ejecter") as ejecter, mock.patch.object(module, "notifier") as notifier:
+            self.assertEqual(module.importer([self.t / "CARTE"]), 1)
+        ejecter.assert_not_called()
+        self.assertIn("1 erreur", notifier.call_args.args[0])
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG"])
+        dernier = json.loads((self.t / "etat" / "dernier.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(dernier["erreurs"]), 1)
+        self.assertIn("illisible", self.journal_texte())
+
+    def test_fichier_de_carte_sans_stat_compte_en_erreur(self):
+        self.photo("CARTE", "DSC_0001.JPG")
+        (self.t / "CARTE" / "DCIM" / "100TEST" / "DSC_0002.JPG").symlink_to(self.t / "nulle-part")
+        r = self.importer("CARTE", simulation=True)
+        self.assertIn("Erreur : DSC_0002.JPG", r.stdout)
+        self.erreur_de_lecture_de_la_carte()
+
+    def test_dossier_de_carte_illisible_compte_en_erreur(self):
+        self.photo("CARTE", "DSC_0001.JPG")
+        ferme = self.t / "CARTE" / "DCIM" / "101TEST"
+        ferme.mkdir()
+        ferme.chmod(0)
+        try:
+            self.erreur_de_lecture_de_la_carte()
+        finally:
+            ferme.chmod(0o755)
+
+    def test_journal_copie_deplacee_le_bon_homonyme_est_retrouve(self):
+        self.regler(vider_la_carte=False)
+        self.photo("CARTE", "DSC_0001.JPG", note="AAAA")
+        self.importer("CARTE")
+        range_ = self.dest / "range"
+        range_.mkdir()
+        (self.dest / "2026-11-09_D750" / "DSC_0001.JPG").rename(range_ / "DSC_0001.JPG")
+        leurre = self.photo("LEURRE", "DSC_0001.JPG", note="BBBB")
+        shutil.copy2(leurre, self.dest / "DSC_0001.JPG")  # à la racine : indexé avant « range »
+        self.assertEqual(leurre.stat().st_size, (range_ / "DSC_0001.JPG").stat().st_size)
+        self.regler(vider_la_carte=True)
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    def test_depot_impossible_a_vider_notifie_et_rien_ne_bouge(self):
+        self.photo("CARTE", "DSC_0001.JPG")
+        dehors = self.temoins(self.t / "ailleurs")
+        sous_depot = self.t / "depot" / "import-cartes-passages"
+        sous_depot.mkdir(parents=True)
+        (sous_depot / "lien").symlink_to(self.t / "ailleurs")
+        module = self.charger()
+        with mock.patch.object(module, "notifier") as notifier:
+            self.assertEqual(module.importer([self.t / "CARTE"]), 1)
+        self.assertIn("Dépôt impossible à nettoyer", notifier.call_args.args[0])
+        self.verifier_temoins(dehors)
+        self.assertEqual(self.sur_la_carte("CARTE"), ["DSC_0001.JPG"])
+        self.assertEqual(self.dans("2026-11-09_D750"), [])
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.t / "etat" / "progression.json").exists())
+
+    def test_sous_depot_en_lien_refuse(self):
+        dehors = self.temoins(self.t / "ailleurs")
+        (self.t / "depot").mkdir()
+        (self.t / "depot" / "import-cartes-passages").symlink_to(self.t / "ailleurs")
+        self.photo("CARTE", "DSC_0001.JPG")
+        r = self.importer("CARTE")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.verifier_temoins(dehors)
+        self.assertEqual(self.sur_la_carte("CARTE"), ["DSC_0001.JPG"])
+        self.assertEqual(self.dans("2026-11-09_D750"), [])
+        self.assertIn("est un lien", self.journal_texte())
+
+    def test_simulation_annonce_le_refus_du_depot_sans_rien_ecrire(self):
+        self.regler(depot=str(self.dest))
+        self.photo("CARTE", "DSC_0001.JPG")
+        r = self.importer("CARTE", simulation=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Réglage « depot » refusé", r.stdout)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.t / "etat" / "logs").exists())
+        self.assertFalse((self.t / "etat" / "dernier.json").exists())
+
+    def test_fichier_de_carte_illisible_jamais_tenu_pour_deja_la(self):
+        f = self.photo("CARTE", "DSC_0001.JPG")
+        pose = self.dest / "a-la-main"
+        pose.mkdir(parents=True)
+        shutil.copy2(f, pose / f.name)
+        mode = f.stat().st_mode
+        f.chmod(0)
+        try:
+            r = self.importer("CARTE")
+        finally:
+            f.chmod(mode)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.sur_la_carte("CARTE"), ["DSC_0001.JPG"])
+        self.assertFalse(self.journal.exists())
+
+    def test_fichier_de_destination_illisible_jamais_tenu_pour_identique(self):
+        f = self.photo("CARTE", "DSC_0001.JPG")
+        octets = f.read_bytes()
+        jour = self.dest / "2026-11-09_D750"
+        jour.mkdir(parents=True)
+        shutil.copy2(f, jour / f.name)
+        mode = (jour / f.name).stat().st_mode
+        (jour / f.name).chmod(0)
+        try:
+            r = self.importer("CARTE")
+        finally:
+            (jour / f.name).chmod(mode)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG", "DSC_0001_2.JPG"])
+        self.assertEqual((jour / "DSC_0001_2.JPG").read_bytes(), octets)
+        self.assertEqual(self.sur_la_carte("CARTE"), [])
+
+    def test_deux_homonymes_differents_dans_le_meme_passage(self):
+        a = self.photo("SLOT1", "DSC_0001.JPG", note="AAAA")
+        b = self.photo("SLOT2", "DSC_0001.JPG", note="BBBB", date="2026:11:09 11:00:00")
+        attendus = [a.read_bytes(), b.read_bytes()]
+        self.assertEqual(len(attendus[0]), len(attendus[1]))
+        r = self.importer("SLOT1", "SLOT2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        jour = self.dest / "2026-11-09_D750"
+        self.assertEqual(self.dans("2026-11-09_D750"), ["DSC_0001.JPG", "DSC_0001_2.JPG"])
+        self.assertEqual([(jour / n).read_bytes() for n in self.dans("2026-11-09_D750")], attendus)
+        self.assertEqual(self.sur_la_carte("SLOT1") + self.sur_la_carte("SLOT2"), [])
 
     # ------------------------------------------------------------------------------------------------ voyages
 

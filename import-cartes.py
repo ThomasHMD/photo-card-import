@@ -11,6 +11,9 @@ Mode d'emploi : README.md.
 Réglages : appareils.json à côté du script (sinon appareils.exemple.json), ou le fichier désigné par la variable
 IMPORT_CARTES_CONFIG. État de la machine : ~/Library/Application Support/import-cartes (ou IMPORT_CARTES_ETAT).
 
+Face à la destination, un fichier n'est tenu pour « déjà là » que si son contenu (empreinte) est le même, pas seulement
+son nom et sa taille ; un fichier déjà au journal est reconnu à son nom, sa taille et sa date de prise de vue.
+
 Copie dans un dépôt intermédiaire du même disque, puis range tout d'un coup dans la destination : un service de
 synchro ne voit rien avant la fin et ne ralentit pas le transfert. Chaque copie est relue depuis le disque
 et comparée à l'octet (empreinte) à ce qui a été lu sur la carte ; un fichier n'est effacé de la carte que si sa copie
@@ -28,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -78,6 +82,7 @@ RE_DATE = re.compile(r"^(\d{4})-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 MARGE_DISQUE = 2 * 1024**3
 BLOC = 8 * 1024**2
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)  # macOS : lire le disque, pas le cache de ce qu'on vient d'écrire
+SOUS_DEPOT = "import-cartes-passages"  # seul dossier du dépôt dont l'outil fait le ménage : le sien
 
 
 # ---------------------------------------------------------------- utilitaires
@@ -145,6 +150,19 @@ def empreinte(p: Path) -> str:
     return h.hexdigest()
 
 
+def signature(p: Path) -> str | None:
+    """Empreinte, ou None si illisible : un fichier qu'on ne peut pas comparer n'est jamais tenu pour identique."""
+    try:
+        return empreinte(p)
+    except OSError:
+        return None
+
+
+def meme_contenu(a: Path, b: Path) -> bool:
+    ha = signature(a)
+    return ha is not None and ha == signature(b)
+
+
 def copier_verifie(src: Path, dst: Path) -> None:
     """Copie en calculant l'empreinte de ce qui est lu sur la carte, écrit sur le disque, relit la copie depuis le
     disque et compare : une seule lecture de la carte, et la certitude que la copie est identique."""
@@ -195,9 +213,14 @@ def volumes_cartes() -> list[Path]:
     return res
 
 
-def lister(volume: Path) -> list[Path]:
+def lister(volume: Path, erreurs: list[str]) -> list[Path]:
+    """Photos et vidéos de la carte ; un dossier illisible s'ajoute à « erreurs »."""
     fichiers = []
-    for racine, dossiers, noms in os.walk(volume / "DCIM"):
+
+    def illisible(e: OSError) -> None:
+        erreurs.append(f"{e.filename} : dossier illisible ({e.strerror})")
+
+    for racine, dossiers, noms in os.walk(volume / "DCIM", onerror=illisible):
         dossiers[:] = sorted(d for d in dossiers if not d.startswith("."))
         for n in sorted(noms):
             if not n.startswith(".") and Path(n).suffix.lower().lstrip(".") in EXTS:
@@ -361,9 +384,9 @@ def noter(lignes: list[list[str]]) -> None:
             f.write("\t".join(l) + "\n")
 
 
-def index_dest() -> dict[str, Path]:
-    """« nom|taille » → chemin, pour tout ce qui est déjà dans la destination (posé à la main avant l'outil compris)."""
-    idx: dict[str, Path] = {}
+def index_dest() -> dict[str, list[Path]]:
+    """« nom|taille » → chemins, pour tout ce qui est déjà dans la destination (posé à la main avant l'outil compris)."""
+    idx: dict[str, list[Path]] = {}
     # Destinations des routages aussi, mais seulement leurs extensions : un rush déplacé à la main dans le dossier de
     # sa vidéo est retrouvé, une image homonyme du dossier de montage ne passe pas pour une photo déjà importée.
     for base, exts in [(DEST, None)] + [(r["racine"], r["exts"]) for r in ROUTAGES]:
@@ -374,17 +397,43 @@ def index_dest() -> dict[str, Path]:
                     continue
                 p = Path(racine) / n
                 try:
-                    idx.setdefault(f"{nfc(n)}|{p.stat().st_size}", p)
+                    idx.setdefault(f"{nfc(n)}|{p.stat().st_size}", []).append(p)
                 except OSError:
                     pass
     return idx
 
 
-def depot_local() -> Path | None:
-    """Dépôt intermédiaire sur le même disque que la destination (rangement final = simple renommage).
+class DepotRefuse(Exception):
+    """Le réglage « depot » désigne un dossier où l'outil ne doit rien faire."""
+
+
+def meme_dossier(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return a == b
+
+
+def refuser_depot(dossier: Path) -> None:
+    reel, dest = dossier.resolve(), DEST.resolve()
+    if os.path.ismount(reel):
+        quoi = "la racine d'un volume"
+    elif meme_dossier(reel, Path.home().resolve()):
+        quoi = "le dossier personnel"
+    elif any(meme_dossier(reel, d) for d in (dest, *dest.parents)):
+        quoi = "la destination ou un dossier qui la contient"
+    else:
+        return
+    raise DepotRefuse(f"Réglage « depot » refusé : {dossier} est {quoi}. Rien copié, rien effacé : corriger ou retirer ce réglage.")
+
+
+def depot_choisi() -> Path:
+    """Sous-dossier SOUS_DEPOT du dépôt réglé, sans rien écrire ; DepotRefuse si le réglage est refusé.
     Réglage « depot » : chemin absolu, ou dossier relatif à la racine du disque de la destination
-    (défaut .import-cartes-depot) ; destination sur le disque du système : ~/.import-cartes-depot."""
-    reglage = os.path.expanduser(str(CONFIG.get("depot", ".import-cartes-depot")))
+    (vide ou absent : .import-cartes-depot) ; destination sur le disque du système : ~/.import-cartes-depot.
+    Ce sous-dossier est le seul endroit où l'outil efface ; refusés : la racine d'un volume, le dossier personnel,
+    la destination ou l'un de ses parents."""
+    reglage = os.path.expanduser(str(CONFIG.get("depot") or "").strip() or ".import-cartes-depot")
     if os.path.isabs(reglage):
         cand = Path(reglage)
     else:
@@ -392,11 +441,23 @@ def depot_local() -> Path | None:
         while not os.path.ismount(racine) and racine != racine.parent:
             racine = racine.parent
         cand = Path.home() / ".import-cartes-depot" if str(racine) == "/" else racine / reglage
+    refuser_depot(cand)
+    propre = cand / SOUS_DEPOT
+    if propre.is_symlink():
+        raise DepotRefuse(f"Dépôt refusé : {propre} est un lien, pas un dossier de l'outil. Rien copié, rien effacé.")
+    refuser_depot(propre)
+    return propre
+
+
+def depot_local() -> Path | None:
+    """Dépôt intermédiaire sur le même disque que la destination (rangement final = simple renommage) : le crée,
+    ou rend None s'il est sur un autre disque."""
+    propre = depot_choisi()
     try:
-        cand.mkdir(parents=True, exist_ok=True)
+        propre.mkdir(parents=True, exist_ok=True)
         DEST.mkdir(parents=True, exist_ok=True)
-        if os.stat(cand).st_dev == os.stat(DEST).st_dev:
-            return cand
+        if os.stat(propre).st_dev == os.stat(DEST).st_dev:
+            return propre
     except OSError:
         pass
     return None
@@ -411,16 +472,45 @@ def vider_depot(depot: Path) -> None:
             os.rmdir(os.path.join(racine, d))
 
 
-def place_libre(cible: Path, taille: int, reserves: set[Path]) -> Path | None:
-    """Chemin final ; None si le même fichier (même nom, même taille) y est déjà. Homonyme différent → nom_2.ext."""
+def preparer_depot() -> tuple[Path | None, str | None]:
+    """(dépôt, message d'abandon). À faire avant d'indexer la destination : un tampon resté d'une coupure, dans un
+    dépôt placé dans la destination, ne doit jamais passer pour une copie."""
+    try:
+        DEST.mkdir(exist_ok=True)  # jamais ses parents : un disque débranché ne doit pas renaître sur celui du système
+    except OSError:
+        return None, f"Destination introuvable ({DEST}) : rien copié, rien effacé."
+    try:
+        depot = depot_local()
+        if depot:
+            vider_depot(depot)
+    except DepotRefuse as e:
+        return None, str(e)
+    except OSError as e:
+        return None, (f"Dépôt impossible à nettoyer ({e}) : rien copié, rien effacé. "
+                      f"Vider à la main le dossier {SOUS_DEPOT} du dépôt.")
+    return depot, None
+
+
+def abandonner(msg: str, noms_vol: str, deja: int) -> int:
+    log(msg)
+    notifier(msg, "Import photos ⚠︎")
+    ecrire(DERNIER, {"fin": datetime.now().isoformat(timespec="seconds"), "volume": noms_vol, "copies": 0,
+                     "deja": deja, "dossiers": {}, "erreurs": [msg], "octets": 0})
+    PROGRESSION.unlink(missing_ok=True)
+    return 1
+
+
+def place_libre(cible: Path, taille: int, source: Path, reserves: set[Path]) -> tuple[Path, bool]:
+    """(chemin, déjà là). Déjà là : ce chemin contient déjà le même fichier (même taille, même contenu que « source »).
+    Sinon le chemin est libre : homonyme différent → nom_2.ext, rien n'est écrasé."""
     n, c = 1, cible
     while True:
         if c not in reserves:
             if not c.exists():
                 reserves.add(c)
-                return c
-            if c.stat().st_size == taille:
-                return None
+                return c, False
+            if c.stat().st_size == taille and meme_contenu(source, c):
+                return c, True
         n += 1
         c = cible.with_name(f"{cible.stem}_{n}{cible.suffix}")
 
@@ -445,8 +535,18 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
         ecrire(PROGRESSION, etat)
         log(f"début : {noms_vol}")
 
-    if not simulation:
+    depot = None
+    if simulation:
+        try:
+            depot_choisi()  # annonce un refus comme le vrai passage, sans rien écrire
+        except DepotRefuse as e:
+            print(e)
+            return 1
+    else:
         actualiser_voyages()
+        depot, msg = preparer_depot()
+        if msg:
+            return abandonner(msg, noms_vol, 0)
     voyages = lire_voyages()
     journal, deja_dest = lire_journal(), index_dest()
     plan = []                  # à copier
@@ -454,17 +554,20 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
     dest_de: dict[str, Path] = {}  # clé → copie dans la destination
     verifies: set[str] = set()     # fichiers de la carte dont la copie a été comparée à l'octet pendant ce passage
     vus_ici: set[str] = set()
+    homonymes: set[str] = set()    # fichiers de la carte : même nom et taille qu'un fichier de la destination, autre contenu
     deja = 0
+    erreurs: list[str] = []
     maintenant = datetime.now().isoformat(timespec="seconds")
     for vol in volumes:
-        fichiers = lister(vol)
+        fichiers = lister(vol, erreurs)
         meta = lire_exif(fichiers)
         par_defaut = appareil_de_la_carte(meta, vol)
         marque_defaut = marque_de_la_carte(meta)
         for f in fichiers:
             try:
                 st = f.stat()
-            except OSError:
+            except OSError as e:
+                erreurs.append(f"{f.name} : illisible sur la carte ({e.strerror})")
                 continue
             m = meta.get(nfc(str(f)), {})
             video = f.suffix.lower().lstrip(".") in VIDEOS
@@ -476,18 +579,28 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
                 if cle in journal and cle not in dest_de:
                     rel = journal[cle]
                     p = DEST / rel if rel and not rel.startswith("(") else None
-                    dest_de[cle] = p if p and p.exists() else deja_dest.get(index)
+                    if not (p and p.exists()):  # copie déplacée : parmi les homonymes, celle de même contenu
+                        candidats = deja_dest.get(index, [])
+                        p = candidats[0] if candidats else None  # aucune identique : la vérification la refusera
+                        if len(candidats) > 1:
+                            h = signature(f)
+                            p = next((c for c in candidats if h and signature(c) == h), p)
+                    dest_de[cle] = p
                 a_vider.append((f, cle, st.st_size))
                 continue
             vus_ici.add(cle)
             app = nom_appareil(m.get("Make"), m.get("Model")) or par_defaut
-            if index in deja_dest:  # déjà posé dans la destination (à la main, avant l'outil)
-                deja += 1
-                dest_de[cle] = deja_dest[index]
-                if not simulation:
-                    noter([[maintenant, app, f.name, str(st.st_size), quand, relatif(deja_dest[index]), vol.name]])
-                a_vider.append((f, cle, st.st_size))
-                continue
+            if index in deja_dest:  # même nom, même taille : déjà là seulement si le contenu est le même
+                h = signature(f)
+                jumeau = next((p for p in deja_dest[index] if h and signature(p) == h), None)
+                if jumeau:  # déjà posé dans la destination (à la main, avant l'outil)
+                    deja += 1
+                    dest_de[cle] = jumeau
+                    if not simulation:
+                        noter([[maintenant, app, f.name, str(st.st_size), quand, relatif(jumeau), vol.name]])
+                    a_vider.append((f, cle, st.st_size))
+                    continue
+                homonymes.add(str(f))
             dossier = f"{quand[:10]}_{app}"
             voyage = voyage_du(quand[:10], voyages)
             if voyage:
@@ -496,6 +609,12 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
             if r:
                 dossier = relatif(r["racine"] / r.get("dossier", "{jour}_{appareil}").format(jour=quand[:10], appareil=app))
             plan.append((f, st.st_size, quand, app, dossier, vol, cle))
+
+    for e in erreurs:  # lecture de la carte
+        if simulation:
+            print(f"Erreur : {e}")
+        else:
+            log(f"erreur : {e}")
 
     octets_total = sum(p[1] for p in plan)
     if simulation:
@@ -515,37 +634,34 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
         return 0
 
     try:
-        DEST.mkdir(exist_ok=True)  # jamais ses parents : un disque débranché ne doit pas renaître sur celui du système
         libre = shutil.disk_usage(DEST).free
         msg = None if octets_total + MARGE_DISQUE <= libre else \
             f"Pas assez de place : {go(octets_total)} à copier, {go(libre)} libres. Rien copié, rien effacé."
     except OSError:
         msg = f"Destination introuvable ({DEST}) : rien copié, rien effacé."
     if msg:
-        log(msg)
-        notifier(msg, "Import photos ⚠︎")
-        ecrire(DERNIER, {"fin": datetime.now().isoformat(timespec="seconds"), "volume": noms_vol, "copies": 0,
-                         "deja": deja, "dossiers": {}, "erreurs": [msg], "octets": 0})
-        PROGRESSION.unlink(missing_ok=True)
-        return 1
+        if depot:
+            try:
+                depot.rmdir()
+            except OSError:
+                pass
+        return abandonner(msg, noms_vol, deja)
 
-    depot = depot_local()
     passage = None
     if depot:
-        vider_depot(depot)
         passage = depot / datetime.now().strftime("%Y%m%d-%H%M%S")
     etat.update(phase="copie", total=len(plan), octets_total=octets_total)
-    copies, erreurs, reserves, octets, interrompu = [], [], set(), 0, False
+    copies, reserves, octets, interrompu = [], set(), 0, False
     lignes, dossiers = [], {}
     try:
         for i, (f, taille, quand, app, dossier, vol, cle) in enumerate(plan):
             etat.update(fait=i, octets_fait=octets, fichier=f.name)
             ecrire(PROGRESSION, etat)
-            cible = place_libre(sous(dossier) / f.name, taille, reserves)
-            if cible is None:  # le même fichier est déjà à sa place
+            cible, presente = place_libre(sous(dossier) / f.name, taille, f, reserves)
+            if presente:  # le même fichier est déjà à sa place
                 deja += 1
-                dest_de[cle] = sous(dossier) / f.name
-                noter([[maintenant, app, f.name, str(taille), quand, f"{dossier}/{f.name}", vol.name]])
+                dest_de[cle] = cible
+                noter([[maintenant, app, f.name, str(taille), quand, relatif(cible), vol.name]])
                 a_vider.append((f, cle, taille))
                 continue
             # Dépôt seulement s'il est sur le disque de la cible (rangement = renommage) ; dossier numéroté : « dossier »
@@ -577,12 +693,21 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
                 if tampon != cible:
                     cible.parent.mkdir(parents=True, exist_ok=True)
                     if cible.exists():  # apparu pendant la copie (rare) : on ne l'écrase jamais
-                        cible = place_libre(cible, taille, set()) or cible.with_name(f"{cible.stem}_bis{cible.suffix}")
+                        libre_, presente = place_libre(cible, taille, tampon, set())
+                        if presente:  # le même contenu y est déjà : à côté, sous un nom réellement libre
+                            libre_, k = cible.with_name(f"{cible.stem}_bis{cible.suffix}"), 1
+                            while os.path.lexists(libre_):
+                                k += 1
+                                libre_ = cible.with_name(f"{cible.stem}_bis{k}{cible.suffix}")
+                        cible = libre_
                     os.rename(tampon, cible)
             except OSError as e:
                 erreurs.append(f"{f.name} : rangement impossible ({e})")
                 log(f"rangement impossible {tampon} → {cible} : {e}")
                 continue
+            if str(f) in homonymes:
+                log(f"{f.name} : même nom et même taille qu'un fichier déjà à destination, contenu différent → "
+                    f"copié en {relatif(cible)}, l'autre n'est pas touché")
             dossiers[dossier] = dossiers.get(dossier, 0) + 1
             lignes.append([maintenant, app, f.name, str(taille), quand, relatif(cible), vol.name])
             dest_de[cle] = cible
@@ -593,6 +718,11 @@ def importer(volumes: list[Path], simulation: bool = False) -> int:
             try:
                 vider_depot(passage)
                 passage.rmdir()
+            except OSError:
+                pass
+        if depot:
+            try:
+                depot.rmdir()  # seulement s'il est vide
             except OSError:
                 pass
 
@@ -776,7 +906,15 @@ def main(argv: list[str]) -> int:
             lancer(cibles)
             return 0
         vols = [Path(c) for c in cibles] if cibles else volumes_cartes()
-        return importer(vols, simulation)
+        try:
+            return importer(vols, simulation)
+        except Exception as e:  # lancé détaché, sans stderr : sans ceci, une panne ne laisse aucune trace
+            if simulation:
+                raise
+            log(traceback.format_exc())
+            msg = f"Import arrêté par une erreur : {e}. Vérifier la carte avant de la formater (voir le journal)."
+            print(msg, file=sys.stderr)
+            return abandonner(msg, ", ".join(v.name for v in vols), 0)
     print(__doc__)
     return 2
 
