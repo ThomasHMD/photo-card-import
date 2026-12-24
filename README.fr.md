@@ -102,6 +102,8 @@ Sur de fausses cartes (de simples dossiers), sans jamais toucher un vrai disque 
 python3 tests/test_import.py
 ```
 
+Il leur faut macOS et `exiftool` (`brew install exiftool`). GitHub Actions les lance à chaque push.
+
 ## Licence
 
 MIT, voir [`LICENSE`](LICENSE).
