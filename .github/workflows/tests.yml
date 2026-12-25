@@ -2,7 +2,8 @@ name: tests
 on: [push, pull_request]
 jobs:
   tests:
-    runs-on: macos-26-intel
+    runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: brew install exiftool
